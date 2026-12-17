@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"debug/buildinfo"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -297,6 +298,30 @@ func normalizeEvents(t *testing.T, stream string) []map[string]any {
 	}
 	require.NoError(t, scanner.Err())
 	return events
+}
+
+func TestBinaryFlags(t *testing.T) {
+	for _, tc := range []struct {
+		version     string
+		panicOnExit bool
+		verbose     string
+	}{
+		{"go1.15.15", false, "-test.v=true"},
+		{"go1.16", true, "-test.v=true"},
+		{"go1.19.13", true, "-test.v=true"},
+		{"go1.20", true, "-test.v=test2json"},
+		{"go1.26.1", true, "-test.v=test2json"},
+		{"devel", true, "-test.v=test2json"},
+		{"", true, "-test.v=test2json"},
+	} {
+		var info *buildinfo.BuildInfo
+		if tc.version != "" {
+			info = &buildinfo.BuildInfo{GoVersion: tc.version}
+		}
+		panicOnExit, verbose := testBinaryFlags(info)
+		assert.Equal(t, tc.panicOnExit, panicOnExit, tc.version)
+		assert.Equal(t, tc.verbose, verbose, tc.version)
+	}
 }
 
 func TestParsePrebuilt(t *testing.T) {

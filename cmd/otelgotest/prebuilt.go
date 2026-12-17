@@ -6,6 +6,7 @@ import (
 	"debug/buildinfo"
 	"errors"
 	"fmt"
+	"go/version"
 	"io"
 	"os"
 	"os/exec"
@@ -93,6 +94,19 @@ func isLocalPath(arg string) bool {
 	return false
 }
 
+// The testing package in the binary parses these flags. Its Go version
+// can differ from the version that built otelgotest. Keep the current
+// defaults when the binary has no recognizable Go version.
+func testBinaryFlags(info *buildinfo.BuildInfo) (panicOnExit bool, verbose string) {
+	if info != nil {
+		v := version.Lang(info.GoVersion)
+		if v != "" && version.Compare(v, "go1.20") < 0 {
+			return version.Compare(v, "go1.16") >= 0, "-test.v=true"
+		}
+	}
+	return true, "-test.v=test2json"
+}
+
 // runPrebuilt runs a prebuilt test binary as go test -json runs a test
 // binary (see runTestActor.Act in cmd/go/internal/test), converts its output
 // with the same converter, and processes the events with gotest.Run. env is
@@ -105,11 +119,13 @@ func runPrebuilt(ctx context.Context, p *prebuilt, tp trace.TracerProvider, opts
 	}
 	userArgs := p.args
 
-	// go test passes -test.paniconexit0, -test.fuzzcachedir when fuzzing,
-	// -test.gocoverdir when covering, then -test.v=test2json and its default
-	// timeout, then the user's flags. Like go test -json -v, a user's
-	// -test.v overrides -test.v=test2json; test2json copes.
-	args := []string{"-test.paniconexit0"}
+	// As in go test, put the user's flags last so they can override
+	// the default verbosity and timeout.
+	panicOnExit, verbose := testBinaryFlags(info)
+	var args []string
+	if panicOnExit {
+		args = append(args, "-test.paniconexit0")
+	}
 	fuzz, _ := lookupTestFlag(userArgs, "fuzz")
 	if _, ok := lookupTestFlag(userArgs, "fuzzcachedir"); fuzz != "" && !ok {
 		args = append(args, "-test.fuzzcachedir="+fuzzCacheDir(pkg))
@@ -126,7 +142,7 @@ func runPrebuilt(ctx context.Context, p *prebuilt, tp trace.TracerProvider, opts
 		args = append(args, "-test.gocoverdir="+dir)
 		env = append(env, "GOCOVERDIR="+dir)
 	}
-	args = append(args, "-test.v=test2json")
+	args = append(args, verbose)
 	timeout := defaultTestTimeout
 	if v, ok := lookupTestFlag(userArgs, "timeout"); !ok {
 		args = append(args, fmt.Sprintf("-test.timeout=%v", timeout))
