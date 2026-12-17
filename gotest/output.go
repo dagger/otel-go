@@ -17,7 +17,7 @@ type packageOutput struct {
 	// Hold only a possible signature, not whole lines or reports. A race
 	// starts with two lines; a separator alone is ordinary output.
 	separator, head outputFragment
-	midLine         bool // the current line no longer matches a signature
+	midLine         bool // only a separator can still match on this line
 	inRace          bool
 	dump            *timeoutDump
 }
@@ -48,8 +48,7 @@ func (p *packageOutput) writePart(part outputFragment) {
 	body, complete := strings.CutSuffix(line, "\n")
 	body = strings.TrimSuffix(body, "\r")
 	start := !p.midLine
-	if start && !complete && (strings.HasPrefix(raceSeparator, body) ||
-		(p.separator.text != "" && strings.HasPrefix(raceWarning, body)) ||
+	if start && !complete && ((p.separator.text != "" && strings.HasPrefix(raceWarning, body)) ||
 		(len(line) < len(timeoutPanicPrefix) && strings.HasPrefix(timeoutPanicPrefix, line))) {
 		if p.head.text == "" {
 			p.head.test = part.test
@@ -70,22 +69,46 @@ func (p *packageOutput) writePart(part outputFragment) {
 		}
 		p.separator = outputFragment{}
 	}
-	switch {
-	case start && strings.HasPrefix(line, timeoutPanicPrefix):
+	if start && strings.HasPrefix(line, timeoutPanicPrefix) {
 		// Unlike a race report, a timeout takes over until package end.
 		p.dump = &timeoutDump{retained: p.ps != nil && p.ps.streams != nil}
 		p.diagnostic(line)
-	case p.inRace:
+		return
+	}
+
+	// A write without a newline can precede either separator. Inside
+	// a report the whole closing line still goes to the package.
+	before, separator := strings.CutSuffix(body, raceSeparator)
+	if p.inRace && complete {
 		p.diagnostic(line)
-		if start && body == raceSeparator {
-			p.inRace = false
+		p.inRace = !separator
+		return
+	}
+	if !complete && !separator {
+		// Keep a possible split separator, not the entire progress line.
+		before = strings.TrimRight(body, "=")
+	}
+	if len(before) < len(body) {
+		cut := len(before)
+		marker := outputFragment{part.test, line[cut:]}
+		if cut < len(head.text) {
+			marker.test = head.test
 		}
-	case start && body == raceSeparator:
-		if head.text != "" {
-			part.test = head.test
+		if complete {
+			p.separator = marker // wait for the exact warning line
+		} else {
+			p.head = marker
 		}
-		p.separator = outputFragment{part.test, line}
-	default:
+		if cut == 0 {
+			return
+		}
+		// Route preceding text with its original attribution.
+		head.text = head.text[:min(cut, len(head.text))]
+		part.text = part.text[:cut-len(head.text)]
+	}
+	if p.inRace {
+		p.diagnostic(head.text + part.text)
+	} else {
 		p.ordinary(head)
 		p.ordinary(part)
 	}

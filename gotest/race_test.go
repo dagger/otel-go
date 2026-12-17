@@ -113,6 +113,54 @@ func TestRaceReportsSplitAcrossEvents(t *testing.T) {
 	}
 }
 
+func TestRaceSeparatorsAfterPartialOutput(t *testing.T) {
+	t.Parallel()
+
+	// A progress write without a newline can share a line with either
+	// separator. Only the text before the opening separator belongs to A.
+	const footer = "==================\n"
+	withDot := strings.TrimSuffix(raceReport, footer) + "." + footer
+	for _, tc := range []struct {
+		name, progress, report string
+		split                  bool
+	}{
+		{"opening", "progress...", raceReport, false},
+		{"closing", "", withDot, false},
+		{"both split", "progress...", withDot, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := testEvent("p")
+			events := []gotest.TestEvent{
+				ev("start", "", ""),
+				ev("run", "TestA", ""),
+			}
+			for line := range strings.Lines(tc.progress + tc.report) {
+				if tc.split && strings.HasSuffix(line, footer) {
+					cut := len(line) - 8
+					events = append(events, ev("output", "TestA", line[:cut]))
+					line = line[cut:]
+				}
+				events = append(events, ev("output", "TestA", line))
+			}
+			events = append(events,
+				ev("pass", "TestA", ""),
+				ev("run", "TestB", ""),
+				ev("output", "TestB", "later detail\n"),
+				ev("pass", "TestB", ""),
+				ev("fail", "", ""),
+			)
+
+			spans, out, logs := runWithOutput(t, events)
+			assert.Equal(t, tc.report, out)
+			assert.Equal(t, tc.report, logsOn(logs.Records(), findSpan(spans, "p")))
+			assert.Equal(t, tc.progress, logsOn(logs.Records(), findSpan(spans, "TestA")))
+			assert.Equal(t, "later detail\n", logsOn(logs.Records(), findSpan(spans, "TestB")))
+			_, out = runWithoutLogs(t, events, gotest.WithVerbose(true))
+			assert.Equal(t, tc.progress+tc.report+"later detail\n", out)
+		})
+	}
+}
+
 func TestPackageRaceReportAndTimeout(t *testing.T) {
 	t.Parallel()
 
@@ -147,7 +195,7 @@ func TestOrdinaryRaceTextStaysOnTest(t *testing.T) {
 	t.Parallel()
 
 	ev := testEvent("p")
-	const text = "log: WARNING: DATA RACE\n==================\nWARNING: DATA RACE example\n==================\n"
+	const text = "log: WARNING: DATA RACE\nprogress...==================\nWARNING: DATA RACE example\n==================\n"
 	spans, out, logs := runWithOutput(t, []gotest.TestEvent{
 		ev("start", "", ""),
 		ev("run", "TestA", ""),
