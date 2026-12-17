@@ -163,15 +163,6 @@ const timeoutStacksLimit = 64 << 10
 // which may already have passed, and a timeout ends no running test, so
 // per-test buffering would drop it; once found, it is routed to the package.
 type timeoutDump struct {
-	// head is the start of the current output line when it may still turn
-	// out to be the signature; test2json can split a line across events.
-	// headTest is the test the head's first fragment was attributed to.
-	head     string
-	headTest string
-	// midLine is set when the current line can no longer be the signature.
-	midLine bool
-
-	active bool
 	// retained is set when the package span's logs keep the whole dump,
 	// which is what allows truncating the copy.
 	retained bool
@@ -181,38 +172,6 @@ type timeoutDump struct {
 	inStacks  bool
 	copied    int
 	truncated bool
-}
-
-// scan reports where the timeout signature's line starts in text, attributed
-// to test, and the part of that line which arrived in earlier events with
-// the test that part was attributed to.
-func (d *timeoutDump) scan(text, test string) (start int, carried, carriedTest string, found bool) {
-	for i := 0; i < len(text); {
-		seg := text[i:]
-		nl := strings.IndexByte(seg, '\n')
-		if nl >= 0 {
-			seg = seg[:nl+1]
-		}
-		if !d.midLine {
-			line := d.head + seg
-			if strings.HasPrefix(line, timeoutPanicPrefix) {
-				carried, carriedTest = d.head, d.headTest
-				d.head, d.headTest = "", ""
-				return i, carried, carriedTest, true
-			}
-			if nl < 0 && strings.HasPrefix(timeoutPanicPrefix, line) {
-				if d.head == "" {
-					d.headTest = test
-				}
-				d.head = line
-				return 0, "", "", false
-			}
-		}
-		d.head, d.headTest = "", ""
-		d.midLine = nl < 0
-		i += len(seg)
-	}
-	return 0, "", "", false
 }
 
 // copyTo copies dump output to w line by line: the panic line and the
@@ -404,8 +363,8 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 	// reported as a passing suite that ran nothing.
 	pkgRuns := map[string]int{}
 
-	// dumps follows each package's output for a test binary timeout panic.
-	dumps := map[string]*timeoutDump{}
+	// Each test binary has its own stream of process-wide diagnostics.
+	outputs := map[string]*packageOutput{}
 
 	// builds holds the output of go test's build-output events by the
 	// ImportPath naming the build, for packages that fail because of it; a
@@ -440,84 +399,31 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 			continue
 		}
 
-		// From a timeout panic on, the package's output is the dump: route it
-		// to the package span's logs and, bounded, to the human-readable
-		// output instead of the test it is attributed to.
-		passedThrough := false
-		if ev.Action == "output" && ev.Output != "" {
-			d := dumps[ev.Package]
-			if d == nil {
-				d = &timeoutDump{}
-				dumps[ev.Package] = d
-			}
-			var dumpText, carried, carriedTest string
-			if d.active {
-				dumpText = ev.Output
-			} else if start, head, headTest, found := d.scan(ev.Output, ev.Test); found {
-				d.active = true
-				dumpText, carried, carriedTest = ev.Output[start:], head, headTest
-				if ps, ok := pkgSpans[ev.Package]; ok && ps.streams != nil {
-					d.retained = true
-				}
-			}
-			if dumpText != "" {
-				before := ev.Output[:len(ev.Output)-len(dumpText)]
-				if ps, ok := pkgSpans[ev.Package]; ok && ps.streams != nil {
-					// The package's own output was logged as it arrived,
-					// a carried part of the signature line included.
-					logText := carried + dumpText
-					if carriedTest == "" {
-						logText = dumpText
-					}
-					if ev.Test == "" && strings.TrimSpace(before) != "PASS" {
-						logText = before + logText
-					}
-					_, _ = io.WriteString(ps.streams.Stdout, logText)
-				}
-				if cfg.output != nil {
-					if cfg.verbose {
-						// Verbose output is printed as it arrives, uncapped.
-						_, _ = io.WriteString(cfg.output, ev.Output)
-					} else {
-						if ev.Test == "" && strings.TrimSpace(before) != "PASS" {
-							_, _ = io.WriteString(cfg.output, before)
-						}
-						// A signature line split across events began in a
-						// buffered test's output; move it to the dump, so it
-						// is not printed again when that test is flushed.
-						stdoutText := dumpText
-						if carried != "" && carriedTest != "" {
-							stdoutText = carried + dumpText
-							if ts, ok := spans[ev.Package+"/"+carriedTest]; ok {
-								if buffered := ts.bufferedOut.String(); strings.HasSuffix(buffered, carried) {
-									ts.bufferedOut.Reset()
-									ts.bufferedOut.WriteString(strings.TrimSuffix(buffered, carried))
-								}
-							}
-						}
-						d.copyTo(cfg.output, stdoutText)
-					}
-				}
-				passedThrough = cfg.verbose
-				ev.Output = before
-				if before == "" || ev.Test == "" {
-					continue
-				}
-			}
+		// Verbose output is always printed as it arrives. Only output events
+		// from a test binary need diagnostic routing, not build output.
+		if cfg.output != nil && ev.Output != "" && (cfg.verbose || ev.Action != "output") {
+			_, _ = io.WriteString(cfg.output, ev.Output)
 		}
-
-		// Pass through the human-readable output.
-		// In verbose mode, write immediately. In non-verbose mode,
-		// buffer per-test output and only flush it on failure.
-		if cfg.output != nil && ev.Output != "" && !passedThrough {
-			if ev.Test != "" && !cfg.verbose {
-				// Buffer test-specific output.
-				key := ev.Package + "/" + ev.Test
-				if ts, ok := spans[key]; ok {
-					ts.bufferedOut.WriteString(ev.Output)
+		if ev.Action == "output" {
+			p := outputs[ev.Package]
+			if p == nil {
+				p = &packageOutput{pkg: ev.Package, ps: pkgSpans[ev.Package], spans: spans}
+				if !cfg.verbose {
+					p.out = cfg.output
 				}
-			} else if cfg.verbose || strings.TrimSpace(ev.Output) != "PASS" {
-				_, _ = io.WriteString(cfg.output, ev.Output)
+				outputs[ev.Package] = p
+			}
+			p.write(ev.Test, ev.Output)
+			continue
+		}
+		if ev.Action == "pass" || ev.Action == "fail" || ev.Action == "skip" {
+			if p := outputs[ev.Package]; p != nil {
+				if ev.Test == "" {
+					p.flush()
+					delete(outputs, ev.Package)
+				} else {
+					p.finishTest(ev.Test)
+				}
 			}
 		}
 
@@ -574,20 +480,6 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 				if b := builds[ev.ImportPath]; b != nil {
 					b.failed = true
 				}
-			case "output":
-				// Output that belongs to no test, such as what TestMain
-				// prints after m.Run or the package's FAIL line, explains
-				// the package's result; the bare PASS line does not.
-				if ps, ok := pkgSpans[ev.Package]; ok && ps.streams != nil &&
-					strings.TrimSpace(ev.Output) != "PASS" {
-					if isBuildFailedLine(ev.Package, ev.Output) {
-						// The fail event names the build that failed,
-						// whose output goes first.
-						ps.heldOutput += ev.Output
-					} else {
-						_, _ = io.WriteString(ps.streams.Stdout, ev.Output)
-					}
-				}
 			case "pass":
 				if ps, ok := pkgSpans[ev.Package]; ok {
 					if pkgRuns[ev.Package] == 0 {
@@ -603,11 +495,7 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 				}
 				delete(activeTests, ev.Package)
 				delete(pkgRuns, ev.Package)
-				delete(dumps, ev.Package)
 			case "fail":
-				if d := dumps[ev.Package]; d != nil && cfg.output != nil && !cfg.verbose {
-					d.flush(cfg.output)
-				}
 				finishUnfinishedTests(&cfg, spans, ev)
 				if ps, ok := pkgSpans[ev.Package]; ok {
 					// A failed build that belongs to no one package, such
@@ -623,7 +511,6 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 				}
 				delete(activeTests, ev.Package)
 				delete(pkgRuns, ev.Package)
-				delete(dumps, ev.Package)
 			case "skip":
 				if ps, ok := pkgSpans[ev.Package]; ok {
 					ps.span.SetStatus(codes.Ok, "skipped")
@@ -634,7 +521,6 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 				}
 				delete(activeTests, ev.Package)
 				delete(pkgRuns, ev.Package)
-				delete(dumps, ev.Package)
 			}
 			continue
 		}
@@ -751,28 +637,6 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 				activeTests[ev.Package][key] = struct{}{}
 			}
 
-		case "output":
-			if ts, ok := spans[key]; ok {
-				// Filter out the === RUN / --- PASS/FAIL/SKIP lines.
-				trimmed := strings.TrimSpace(ev.Output)
-				if trimmed == "" ||
-					strings.HasPrefix(trimmed, "=== RUN") ||
-					strings.HasPrefix(trimmed, "=== PAUSE") ||
-					strings.HasPrefix(trimmed, "=== CONT") ||
-					strings.HasPrefix(trimmed, "--- PASS") ||
-					strings.HasPrefix(trimmed, "--- FAIL") ||
-					strings.HasPrefix(trimmed, "--- SKIP") {
-					continue
-				}
-
-				ts.output.WriteString(ev.Output)
-
-				// Route to span logs if configured.
-				if ts.streams != nil {
-					_, _ = io.WriteString(ts.streams.Stdout, ev.Output)
-				}
-			}
-
 		case "pass":
 			if active := activeTests[ev.Package]; active != nil {
 				delete(active, key)
@@ -825,11 +689,8 @@ func Run(ctx context.Context, r io.Reader, tp trace.TracerProvider, opts ...Opti
 
 	// The stream ended without a package result, as when go test is killed:
 	// copy what remains of a dump and close the package log streams.
-	for pkg, d := range dumps {
-		if d.active && cfg.output != nil && !cfg.verbose {
-			d.flush(cfg.output)
-		}
-		delete(dumps, pkg)
+	for _, p := range outputs {
+		p.flush()
 	}
 	for _, ps := range pkgSpans {
 		ps.closeStreams()
