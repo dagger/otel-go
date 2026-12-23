@@ -1094,7 +1094,12 @@ func ReexportLogsFromPB(ctx context.Context, exp sdklog.Exporter, resourceLogs [
 			}
 		}
 	}
-	return exp.Export(ctx, processor.logs)
+	// The exporter may keep records, and each one points back at the logger
+	// that emitted it, and so at the processor. Don't have the processor keep
+	// the request's other records alive along with it.
+	logs := processor.logs
+	processor.logs = nil
+	return exp.Export(ctx, logs)
 }
 
 type collectLogProcessor struct {
