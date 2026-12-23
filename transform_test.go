@@ -2,7 +2,9 @@ package otel_test
 
 import (
 	"context"
+	"runtime"
 	"testing"
+	"weak"
 
 	otel "github.com/dagger/otel-go"
 	"github.com/stretchr/testify/assert"
@@ -177,3 +179,35 @@ func (e *collectExporter) Export(ctx context.Context, records []sdklog.Record) e
 func (e *collectExporter) Shutdown(ctx context.Context) error { return nil }
 
 func (e *collectExporter) ForceFlush(ctx context.Context) error { return nil }
+
+type keepOneExporter struct {
+	collectExporter
+	kept    sdklog.Record
+	another weak.Pointer[sdklog.Record]
+}
+
+func (e *keepOneExporter) Export(_ context.Context, records []sdklog.Record) error {
+	e.kept = records[0]
+	e.another = weak.Make(&records[1])
+	return nil
+}
+
+// An exporter that keeps one record must not keep the rest of its request.
+func TestReexportLogsFromPBKeptRecordKeepsOnlyItself(t *testing.T) {
+	exp := &keepOneExporter{}
+
+	body := func(s string) *otlpcommonv1.AnyValue {
+		return &otlpcommonv1.AnyValue{Value: &otlpcommonv1.AnyValue_StringValue{StringValue: s}}
+	}
+	err := otel.ReexportLogsFromPB(context.Background(), exp, []*otlplogsv1.ResourceLogs{{
+		ScopeLogs: []*otlplogsv1.ScopeLogs{{
+			Scope:      &otlpcommonv1.InstrumentationScope{Name: "test"},
+			LogRecords: []*otlplogsv1.LogRecord{{Body: body("kept")}, {Body: body("not kept")}},
+		}},
+	}})
+	require.NoError(t, err)
+
+	runtime.GC()
+	assert.Nil(t, exp.another.Value(), "the request's records are still held")
+	assert.Equal(t, "kept", exp.kept.Body().AsString())
+}
